@@ -1,0 +1,175 @@
+name: Build and publish
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "latest open3e release, e.g. v1.2.3"
+        required: true
+        type: string
+
+concurrency:
+  group: build-and-publish
+  cancel-in-progress: false
+
+permissions: {}
+
+env:
+  IMAGE: ghcr.io/${{ github.repository }}
+  UPSTREAM: open3e/open3e # official open3e repository
+
+jobs:
+  build-and-publish:
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: write # create gh release
+      packages: write # push docker images to registry
+      id-token: write # sign attestation
+      attestations: write
+      artifact-metadata: write
+
+    env:
+      VERSION: ${{ inputs.version }}
+      GH_TOKEN: ${{ github.token }} # used by gh
+
+    steps:
+      - name: Check that the version is not published as docker image yet
+        run: |
+          published=$(gh release list --repo "${GITHUB_REPOSITORY}" --limit 1000 --json tagName --jq '.[].tagName')
+          if grep -qxF -- "${VERSION}" <<< "${published}"; then
+            echo "::error::${VERSION} is already published"
+            exit 1
+          fi
+
+      # no builds of older releases, so every build can be tagged as latest
+      - name: Check that the version is the latest open3e release
+        run: |
+          latest=$(gh release view --repo "${UPSTREAM}" --json tagName --jq .tagName)
+          if [ "${VERSION}" != "${latest}" ]; then
+            echo "::error::${VERSION} is not the latest open3e release ${latest}"
+            exit 1
+          fi
+
+      - name: Get commit of the open3e release
+        id: release
+        run: |
+          commit=$(gh api "repos/${UPSTREAM}/commits/tags/${VERSION}" --jq .sha)
+          echo "commit=${commit}" >> "${GITHUB_OUTPUT}"
+
+      - name: Check that the version matches the open3e project version
+        env:
+          COMMIT: ${{ steps.release.outputs.commit }}
+        run: |
+          curl -sSfL "https://raw.githubusercontent.com/${UPSTREAM}/${COMMIT}/pyproject.toml" -o "${RUNNER_TEMP}/pyproject.toml"
+          project_version=$(yq '.project.version' "${RUNNER_TEMP}/pyproject.toml")
+
+          if [ "${VERSION}" != "v${project_version}" ]; then
+            echo "::error::${VERSION} does not match open3e project version ${project_version}"
+            exit 1
+          fi
+
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up QEMU for arm64 build
+        uses: docker/setup-qemu-action@v4
+
+      - name: Set up docker buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Generate metadata (tags, labels) for Docker
+        id: meta
+        uses: docker/metadata-action@v6
+        env:
+          DOCKER_METADATA_ANNOTATIONS_LEVELS: manifest,index # attach annotations to image manifest so they are used by ghcr.io
+        with:
+          images: ${{ env.IMAGE }}
+          # highest priority is used as image version (label)
+          tags: |
+            type=raw,value=${{ env.VERSION }},priority=300
+            type=raw,value=latest
+          labels: |
+            io.github.open3e.revision=${{ steps.release.outputs.commit }}
+
+      - name: Build image for smoke test
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          build-args: OPEN3E_COMMIT=${{ steps.release.outputs.commit }}
+          load: true
+          tags: open3e:smoke-test
+
+      - name: Smoke test and verify image
+        env:
+          COMMIT: ${{ steps.release.outputs.commit }}
+        run: |
+          docker run --rm open3e:smoke-test --help | tee "${RUNNER_TEMP}/help.txt"
+          read -r _ version commit <<< "$(tail -n 1 "${RUNNER_TEMP}/help.txt")"
+          commit=${commit//[()]/}
+
+          if [ "v${version}" != "${VERSION}" ]; then
+            echo "::error::Image contains open3e version ${version}, expected ${VERSION}"
+            exit 1
+          fi
+
+          if [ -z "${commit}" ] || [[ "${COMMIT}" != "${commit}"* ]]; then
+            echo "::error::Image contains open3e commit ${commit}, expected ${COMMIT}"
+            exit 1
+          fi
+
+      - name: Log in to container registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Build and push docker image
+        id: docker-push
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          build-args: OPEN3E_COMMIT=${{ steps.release.outputs.commit }}
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          annotations: ${{ steps.meta.outputs.annotations }}
+
+      - name: Generate and push docker image attestation
+        uses: actions/attest@v4
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.docker-push.outputs.digest }}
+          push-to-registry: true
+
+      - name: Create GitHub release
+        env:
+          COMMIT: ${{ steps.release.outputs.commit }}
+          IMAGE_TAGS: ${{ steps.meta.outputs.tags }}
+          DIGEST: ${{ steps.docker-push.outputs.digest }}
+        run: |
+          cat > "${RUNNER_TEMP}/notes.md" <<EOF
+          Docker image of [open3e ${VERSION}](https://github.com/${UPSTREAM}/releases/tag/${VERSION}), see there for the changes in open3e.
+
+          \`\`\`
+          docker pull ${IMAGE}:${VERSION}
+          \`\`\`
+
+          **Source:** [${UPSTREAM}@${COMMIT:0:7}](https://github.com/${UPSTREAM}/tree/${COMMIT})
+          **Digest:** \`${DIGEST}\`
+          **Image tags at build time:**
+          \`\`\`
+          ${IMAGE_TAGS}
+          \`\`\`
+          EOF
+
+          gh release create "${VERSION}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --target "${GITHUB_SHA}" \
+            --title "${VERSION}" \
+            --notes-file "${RUNNER_TEMP}/notes.md" \
+            --latest

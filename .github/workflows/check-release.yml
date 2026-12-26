@@ -1,0 +1,32 @@
+name: Check for new open3e release
+
+on:
+  schedule:
+    - cron: "23 4 * * *" # every night
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write # start the build workflow
+
+env:
+  UPSTREAM: open3e/open3e # official open3e repository
+
+jobs:
+  check-release:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Start build if the latest open3e release is not published as docker image yet
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          latest=$(gh release view --repo "${UPSTREAM}" --json tagName --jq .tagName)
+          published=$(gh release list --repo "${GITHUB_REPOSITORY}" --limit 1000 --json tagName --jq '.[].tagName')
+
+          if grep -qxF "${latest}" <<< "${published}"; then
+            echo "open3e ${latest} is already published, nothing to do"
+          else
+            echo "open3e ${latest} is not published yet, starting build"
+            gh workflow run build-and-publish.yml --repo "${GITHUB_REPOSITORY}" --ref "${GITHUB_REF_NAME}" -f version="${latest}"
+          fi
